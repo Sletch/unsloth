@@ -3,6 +3,7 @@
 
 import { create } from "zustand";
 import { AUTH_SESSION_CLEARED_EVENT, authFetch, getAuthSessionEpoch } from "@/features/auth";
+import { openStreamResponse } from "@/lib/open-stream-response";
 import { readSseJsonEvents } from "@/lib/sse-json-events";
 import { expectThreadOpen } from "@/lib/thread-open-prefetch";
 import { CLAW_API, getClawStatus } from "./api";
@@ -11,7 +12,7 @@ import {
   type ClawEffect,
   type ClawEventState,
   type CommandCard,
-  MAX_CARDS,
+  withCard,
   type PendingSend,
   resolvePendingSend,
 } from "./events";
@@ -32,14 +33,13 @@ export function keepPanelOpen(open: boolean): void {
   try {
     localStorage.setItem(CLAW_PANEL_KEY, open ? "1" : "0");
   } catch {
-    // Private mode: the agent still keeps it.
   }
 }
 
 export type ClawConnection = "idle" | "connecting" | "open" | "lost";
 
 export type ClawLibraryTab = "memory" | "skills" | "apps" | "mcp";
-export type ClawSettingsSection = "claw" | "approvals" | "telegram";
+export type ClawSettingsSection = "claw" | "approvals" | "telegram" | "model";
 
 interface ClawStore extends ClawEventState {
   connection: ClawConnection;
@@ -51,7 +51,6 @@ interface ClawStore extends ClawEventState {
   phonePanelOpen: boolean;
   replyQuote: string | null;
   settingsSection: ClawSettingsSection | null;
-  skillsOpen: boolean;
   introIn: string | null;
   newJobOpen: boolean;
   runSettingsOpen: boolean;
@@ -132,7 +131,6 @@ const INITIAL = {
   phonePanelOpen: false,
   replyQuote: null,
   settingsSection: null,
-  skillsOpen: false,
   introIn: null,
   emptyChat: false,
   leftChat: null,
@@ -192,10 +190,10 @@ export const useClawStore = create<ClawStore>()((set, get) => ({
     set((state) => ({ pendingSends: state.pendingSends.filter((s) => s.clientId !== clientId) })),
   addCard: (card) =>
     set((state) => ({
-      commandCards: [
-        ...state.commandCards,
-        { ...card, id: card.id ?? `card-${Date.now()}-${Math.random().toString(36).slice(2)}` },
-      ].slice(-MAX_CARDS),
+      commandCards: withCard(state.commandCards, {
+        ...card,
+        id: card.id ?? `card-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      }),
     })),
   dismissCard: (id) =>
     set((state) => ({ commandCards: state.commandCards.filter((card) => card.id !== id) })),
@@ -236,7 +234,6 @@ function expectWindowThread(status: ClawStatus): void {
 const SILENCE_MS = 45_000;
 const BACKOFF_MS = [1000, 2000, 4000, 8000, 15000];
 
-/** Nothing happens in an agent that was never started, so it needs no stream. */
 export function usesClawEvents(status: ClawStatus | null): boolean {
   return Boolean(status && (status.configured || status.running || status.starting));
 }
@@ -317,7 +314,7 @@ export async function followClawEvents(signal: AbortSignal): Promise<void> {
       if (!fresh) again = cursor.align(now.events_seq) || again;
       fresh = false;
       try {
-        const response = await authFetch(`${CLAW_API}/events?after=${cursor.seq}`, {
+        const response = await openStreamResponse(authFetch, `${CLAW_API}/events?after=${cursor.seq}`, {
           headers: { Accept: "text/event-stream" },
           signal: stop,
         });

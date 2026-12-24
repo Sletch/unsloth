@@ -3,7 +3,7 @@
 
 import type { ClawConversation, ClawJob, ClawJobs, ClawRun } from "../types";
 
-export type TaskFilterStatus = "progress" | "attention" | "completed";
+export type TaskFilterStatus = "attention" | "current" | "earlier";
 
 export interface TaskFilter {
   status: TaskFilterStatus | null;
@@ -15,7 +15,6 @@ export interface LiveThreads {
   waiting: ReadonlySet<string>;
 }
 
-/** Open: it replied or ran, and nobody marked it as complete. */
 export type TaskState = "attention" | "working" | "open" | "done";
 
 export type Task = { key: string; at: number; state: TaskState } & (
@@ -45,6 +44,9 @@ export function heartbeatJob(beat: ClawJobs["heartbeat"]): ClawJob | null {
     failures: 0,
     running: beat.running,
     last_run: beat.last_run,
+    model: beat.model,
+    model_problem: beat.model_problem,
+    reasoning_effort: null,
   };
 }
 
@@ -73,17 +75,19 @@ const URGENCY: Record<TaskState, number> = { attention: 0, working: 1, open: 2, 
 
 export function buildTasks({
   chats,
+  current,
   jobs,
   moreChats,
   filter: { status, hideScheduled },
   live,
 }: {
   chats: ClawConversation[];
+  current: string | null;
   jobs: ClawJob[];
   moreChats: boolean;
   filter: TaskFilter;
   live: LiveThreads;
-}): Record<"attention" | "working" | "recent" | "completed", Task[]> {
+}): Record<TaskFilterStatus, Task[]> {
   const tasks: Task[] = [];
   for (const chat of chats) {
     const state = chatState(chat, live);
@@ -91,7 +95,6 @@ export function buildTasks({
     const at = state === "done" ? chat.created_at : Math.max(chat.created_at, chat.updated_at ?? 0);
     tasks.push({ key: chatKey(chat.thread_id), at, state, chat });
   }
-  // A completed job older than the last chat loaded waits for it, or the next page would land above.
   const from = moreChats ? (chats.at(-1)?.created_at ?? 0) : 0;
   for (const job of hideScheduled ? [] : jobs) {
     const state = jobState(job, live);
@@ -99,13 +102,15 @@ export function buildTasks({
     if (state === "done" && at < from) continue;
     tasks.push({ key: jobKey(job.slug), at, state, job });
   }
-  tasks.sort((a, b) => URGENCY[a.state] - URGENCY[b.state] || b.at - a.at);
-  const group = (state: TaskState, shown: TaskFilterStatus) =>
-    status === null || status === shown ? tasks.filter((task) => task.state === state) : [];
-  return {
-    attention: group("attention", "attention"),
-    working: group("working", "progress"),
-    recent: group("open", "completed"),
-    completed: group("done", "completed"),
+  const pinned = (task: Task) => task.chat?.thread_id === current && task.state !== "done";
+  const groupOf = (task: Task): TaskFilterStatus => {
+    if (task.state === "done") return "earlier";
+    return task.state === "attention" && (status === "attention" || !pinned(task)) ? "attention" : "current";
   };
+  tasks.sort(
+    (a, b) => Number(pinned(b)) - Number(pinned(a)) || URGENCY[a.state] - URGENCY[b.state] || b.at - a.at,
+  );
+  const group = (name: TaskFilterStatus) =>
+    status === null || status === name ? tasks.filter((task) => groupOf(task) === name) : [];
+  return { attention: group("attention"), current: group("current"), earlier: group("earlier") };
 }

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from loggers import get_logger
 
-from core.claw import carry, engine, prompt, store, workspace
+from core.claw import carry, engine, fit, prompt, store, workspace
 from core.claw.channels.base import Outgoing
 from core.claw.conversation import USAGE_PREFIX
 from core.claw.engine import TurnFailed, _task_cancelling, answer_parts, chat_sampling
@@ -47,10 +47,10 @@ class ChatLane:
         self.live_sent = False
         self.live_queue: Optional[asyncio.Future] = None
         self.context: Optional["ClawContext"] = None
-        # Steps of an earlier, cut reply to these messages, and those of this turn's failed tries.
         self.before: list[dict] = []
         self.done: list[dict] = []
         self.cut: list[str] = []
+        self.told_window: Optional[int] = None
 
     def reset(self) -> None:
         self.wake = asyncio.Event()
@@ -149,7 +149,10 @@ class ChatLane:
                     "The model sent an empty reply. Try again or rephrase.", kind = "turn"
                 )
             if (result.finish_reason or "") == "length":
-                reply += "\n\n[claw] The reply hit the length limit and was cut off."
+                reply += (
+                    "\n\n[claw] The reply hit the length limit and was cut off. "
+                    'Send "continue" for the rest.'
+                )
             # From here the answer is durable: a restart sends it instead of answering again.
             entries = claw.delivery.entries(
                 Outgoing("reply", reply, tuple(context.files), "reply"), reach
@@ -274,7 +277,6 @@ class ChatLane:
                 carry.forget(self.thread_id, self.cut)
 
     async def _settle_failed(self, error: str, origins: list[str]) -> bool:
-        """Keeps what was done in the chat, for the owner to see and Retry to go on from."""
         if self.mirror is None or not (self.done or self.before):
             await self._discard(error)
             return bool(self.cut)
@@ -351,7 +353,6 @@ class ChatLane:
                     claw.emit("notice", "The model refused the picture; answering without it.")
                     continue
                 if self.done or self.before:
-                    # Never from the start: its tools have run.
                     if failure.code == "failed" and not went_on:
                         went_on = True
                         claw.emit("notice", "Turn failed; going on from its last step.")
@@ -383,9 +384,11 @@ class ChatLane:
         from state.tool_policy import TOOL_CALLS_PAUSED_MESSAGE, tool_calls_paused
 
         claw = self.claw
+        context.said = "\n".join(item["text"] or "" for item in queued)
         system = await asyncio.to_thread(
             claw.system_prompt, "chat", context, None, state.get("context")
         )
+        await self.tell_small_window(context, state.get("context"))
         history = await asyncio.to_thread(
             lambda: prompt.history_messages(thread_id, with_tools = with_tools)
         )
@@ -393,6 +396,9 @@ class ChatLane:
             history.pop()
         if not history:
             raise TurnFailed("empty", "Nothing to answer.")
+        if state.get("context"):
+            used = context.tool_tokens + fit.tokens(system)
+            prompt.quote_long_reply(history, fit.last_reply_tokens(state["context"], used))
         if state.get("vision", False) is not False:
             images = [f for item in queued for f in item["files"] if f.get("kind") == "image"]
             if images:
@@ -408,7 +414,6 @@ class ChatLane:
             context.saw(message.get("content"))
         model = claw.models.turn_model()
         self.live_count = 0
-        # A try that goes on after a failure streams into the same reply.
         if self.mirror is None:
             self.mirror = await RunMirror.open(
                 thread_id = thread_id,
@@ -447,6 +452,7 @@ class ChatLane:
                 **({"studio_tool_history": True} if prompt.has_tool_history(messages) else {}),
             },
             claw_context = context,
+            effort = claw.config.get("reasoning_effort"),
             on_text = self.live_text,
             on_event = claw.turn_events(
                 self.mirror, "chat", thread_id, self.origins, queued, context
@@ -455,8 +461,21 @@ class ChatLane:
             private_attrs = claw.mcp_attrs(context),
         )
 
+    async def tell_small_window(self, context: "ClawContext", window: Optional[int]) -> None:
+        if "job" not in context.left_out or window == self.told_window:
+            return
+        self.told_window = window
+        await self.claw.studio.clear("window")
+        await self.claw.delivery.notify(
+            f"[claw] The model's context length is only {window:,} tokens, so I work without "
+            f"{', '.join(context.missing)}. I see less of my memory and of earlier messages, and "
+            "little of what a command, a file or a web page returns. A longer context length in "
+            "the model's settings brings all of it back.",
+            origins = self.reach,
+            kind = "window",
+        )
+
     def chat_tool_calls(self) -> int:
-        """At least 1: 0 would turn the claw's tools off."""
         value = (self.claw.config.get("chat") or {}).get("max_tool_calls")
         try:
             return max(1, min(9999, int(value)))

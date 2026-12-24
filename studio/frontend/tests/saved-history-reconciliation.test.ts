@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import ts from "@typescript/typescript6";
+import ts from "./helpers/typescript.mjs";
 
 import type { ExportedMessageRepository, MessageStatus } from "@assistant-ui/react";
 
@@ -504,6 +504,14 @@ test("a running view is left alone", () => {
     appendExternalStoredTurns(view as never, [stored("u2", "user", "a1", 3)], toRuntime),
     null,
   );
+});
+
+test("the Agent moves to a new branch, as it has no switcher", () => {
+  const first = [stored("u1", "user", null, 1), stored("a1", "assistant", "u1", 2)];
+  const edited = [stored("u1b", "user", null, 3), stored("a1b", "assistant", "u1b", 4)];
+  const turns = [...first, ...edited];
+  const next = appendExternalStoredTurns(openView() as never, turns, toRuntime, undefined, false, true);
+  assert.equal(next?.headId, "a1b");
 });
 
 test("a turn on another branch is added without moving the head", () => {

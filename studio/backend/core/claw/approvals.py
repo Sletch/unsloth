@@ -52,7 +52,6 @@ def _uploads(name: str, args: dict) -> bool:
 
 
 def _known(url: str, known_url: Optional[Callable[[str], bool]]) -> bool:
-    """A page the turn was given or found. An address the model made up can carry what it knows."""
     from urllib.parse import urlsplit
 
     if known_url is not None and known_url(url):
@@ -106,12 +105,12 @@ def claw_confirmation_rule(
     known_url: Optional[Callable[[str], bool]] = None,
 ) -> Callable[[str, Any], Optional[bool]]:
     from core.claw.studio_tools import STOP_TRAINING
+    from core.inference.mcp_permissions import needs_approval
     from core.inference.tools import is_always_safe_tool, is_high_risk_tool_call
 
     def rule(name: str, arguments: Any) -> Optional[bool]:
         args = arguments if isinstance(arguments, dict) else {}
         if lowered and name in HOST_TOOLS:
-            # This turn started with full access and still runs outside the sandbox.
             return True
         if mode == "never":
             # Sandboxed: an unasked high-risk python/terminal call runs only under OS isolation.
@@ -126,9 +125,13 @@ def claw_confirmation_rule(
         if name == "studio":
             return str(args.get("action") or "").strip().lower() == STOP_TRAINING
         if name.startswith("mcp__"):
+            if _owner_always_asks(name):
+                return True
             if any(name.startswith(prefix) for prefix in trusted_prefixes):
                 return False
-            return True if mode == "all" else _risky(is_high_risk_tool_call, name, args)
+            return mode == "all" or needs_approval(
+                name, args, "auto", lambda: _risky(is_high_risk_tool_call, name, args)
+            )
         if mode == "all":
             return True
         if name == "edit_file":
@@ -182,6 +185,18 @@ def _inside(args: dict, workspace_dir: Optional[str]) -> bool:
         path = os.path.join(root, path)
     real = os.path.realpath(path)
     return real == root or real.startswith(root + os.sep)
+
+
+def _owner_always_asks(name: str) -> bool:
+    """Always ask on the Apps & Skills page is stricter than the agent's own Always allow."""
+    from core.inference import mcp_permissions
+    from core.inference.tools import _mcp_raw_tool_name
+    from storage import mcp_servers_db
+
+    row = mcp_servers_db.get_server_for_tool(name.split("__", 2)[1])
+    choices = mcp_permissions.saved_permissions(row)
+    choice = choices.get(_mcp_raw_tool_name(name)) or choices.get(mcp_permissions.EVERY_TOOL)
+    return choice == mcp_permissions.ASK
 
 
 def trusted_prefixes(server_ids: list[str]) -> tuple[str, ...]:
@@ -455,7 +470,6 @@ class ApprovalBroker:
         if request.host_access and by != "studio" and decision == "allow":
             return "studio_only"
         if request.answering is not None:
-            # Answered but not yet confirmed: a late answer must not change who the outcome names.
             return "stale"
         request.answering = by
         resolved = await asyncio.to_thread(

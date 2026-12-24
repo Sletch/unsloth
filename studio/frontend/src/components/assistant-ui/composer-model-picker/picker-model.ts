@@ -537,6 +537,13 @@ export function pickerSide(
   return above < PICKER_MIN_ROOM && below > above ? "bottom" : "top";
 }
 
+export function roomierSide(
+  trigger: { top: number; bottom: number } | null,
+  viewportHeight: number,
+): "top" | "bottom" {
+  return trigger && trigger.top > viewportHeight - trigger.bottom ? "top" : "bottom";
+}
+
 export const PICKER_GAP = 8;
 /** From the window, never a tab's row count, in on-screen px. */
 export function pickerMinHeight(
@@ -718,4 +725,13 @@ export function quantUpdateCachePath(
   return (
     variant.cache_ref || variant.cache_path || repo?.cache_path || undefined
   );
+}
+
+/** A local effort model has no Off stop: its lowest one is "none". */
+export function isThinkingOffLevel(level: string): boolean {
+  return level === OFF_LEVEL || level === "none";
+}
+
+export function mayThinkWithTools(checkpoint: string): boolean {
+  return /inkling-2-mini/i.test(checkpoint);
 }

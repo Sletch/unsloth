@@ -192,7 +192,6 @@ def _text_of(content: Any) -> str:
 _TOOL_NOTE = re.compile(r"^\s*\[tools? used:[^\]\n]*\]\s*\n?", re.IGNORECASE)
 
 
-# Small models repeat the time line that starts every owner message.
 _ECHOED_TIME = re.compile(r"^\s*\[\w{3} \d{4}-\d\d-\d\d \d\d:\d\d [^\]\n]*\]\s*")
 
 
@@ -371,6 +370,19 @@ def history_messages(thread_id: str, *, with_tools: bool = True) -> list[dict]:
     while turns and turns[0]["role"] != "user":
         turns.pop(0)
     return turns
+
+
+def quote_long_reply(history: list[dict], limit: int) -> None:
+    """A full window drops a long reply whole, so its end moves into the newest message."""
+    if len(history) < 2 or not isinstance(history[-1]["content"], str):
+        return
+    last, text = history[-2], history[-2].get("content")
+    if last["role"] != "assistant" or last.get("tool_calls") or not isinstance(text, str):
+        return
+    if fit.tokens(text) > limit:
+        end = fit.end_of(text, min(limit, fit.REPLY_END_TOKENS))
+        quote = f"[Your last reply was long. It ended with:]\n{end}\n[End of your last reply]"
+        history[-1] = {**history[-1], "content": f"{quote}\n\n{history[-1]['content']}"}
 
 
 def delivery_note(delivery: dict, text: str) -> str:

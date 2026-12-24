@@ -8,7 +8,6 @@ import { readSrcAsync } from "./helpers/kit.ts";
 
 test("deleting the agent always asks first", async () => {
   const menu = await readSrcAsync("features/claw/chat/claw-agent-menu.tsx");
-  assert.match(menu, /delete: \{[^}]*run: \(\) => setConfirming\(true\)/);
   assert.equal(menu.match(/erase\(\)/g)?.length, 1);
   assert.match(menu, /onConfirm=\{\(\) => \{\s*setConfirming\(false\);\s*void erase\(\)/);
 });

@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import stat
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -48,9 +49,14 @@ class ClawContext:
     research: Optional[Callable[[str], str]] = None
     loaded_model: Optional[Callable[[], Optional[str]]] = None
     left_out: frozenset = frozenset()
+    missing: tuple[str, ...] = ()
+    tool_tokens: int = 0
+    said: str = ""
+    turn: str = field(default_factory = lambda: uuid.uuid4().hex)
+    memory_before: str = ""
     memory_shown: str = ""
-    # The steps of the turn going now, kept if it is cut off.
     live: Any = None
+    find_model: Optional[Callable[[str], Optional[str]]] = None
     seen: list[str] = field(default_factory = list)
     # Full access was taken back after this turn started with it.
     lowered: Callable[[], bool] = lambda: False
@@ -144,6 +150,10 @@ JOB = _fn(
             "description": "For add/update: how long one run may take before it is stopped, "
             "1 to 120 minutes, or 0 for no limit. Leave it out to use the owner's default; "
             "set it only when the owner asks.",
+        },
+        "model": {
+            "type": "string",
+            "description": "Only if the owner names one: the model for this job, or 'same'.",
         },
     },
     ["action"],
@@ -292,6 +302,7 @@ def execute(name: str, arguments: dict) -> Optional[str]:
                 default_timeout_s = context.default_timeout_s,
                 wake = context.wake,
                 stop = context.stop_job,
+                find_model = context.find_model,
             )
         if name == "job_done":
             return _job_done(context, args)
@@ -319,9 +330,27 @@ def before_edit(arguments: Any) -> Any:
     from core.claw import workspace
 
     path = arguments.get("path")
-    return (
-        {**arguments, "path": workspace.memory_path(path)} if isinstance(path, str) else arguments
-    )
+    if not isinstance(path, str):
+        return arguments
+    edits = arguments.get("edits")
+    path = workspace.file_with(workspace.memory_path(path), edits)
+    edits = {"edits": workspace.without_repeats(path, edits)} if edits else {}
+    return {**arguments, "path": path, **edits}
+
+
+def refused_edit(arguments: Any) -> str:
+    context = current()
+    if context is None or not isinstance(arguments, dict):
+        return ""
+    from core.claw import workspace
+
+    path, edits = str(arguments.get("path") or ""), arguments.get("edits")
+    try:
+        context.memory_before = workspace.memory_text(path)
+        return workspace.old_value(path, edits, context.said, context.turn)
+    except Exception:
+        logger.exception("claw: could not check an edit of the memory")
+        return ""
 
 
 def after_edit(arguments: Any, result: str) -> str:
@@ -335,16 +364,20 @@ def after_edit(arguments: Any, result: str) -> str:
     from core.claw import workspace
 
     note = workspace.text_now if missed else workspace.edit_note
+    path = str(arguments.get("path") or "")
     try:
-        return result + note(str(arguments.get("path") or ""))
+        if not missed:
+            context = current()
+            after = workspace.memory_text(path)
+            workspace.note_replaced(context.memory_before, after, context.turn)
+        return result + note(path)
     except Exception:
         logger.exception("claw: could not check the edited file's size")
         return result
 
 
 def after_search(arguments: Any, result: str) -> str:
-    """A search of this conversation that finds nothing goes on in the earlier ones. A model that
-    is only told "nothing" tells the owner that they never said it."""
+    """Told only "nothing", a model tells the owner they never said it: look further back."""
     if not result.startswith("No earlier turns of this conversation"):
         return result
     query = str((arguments if isinstance(arguments, dict) else {}).get("query") or "").strip()
@@ -431,7 +464,6 @@ def _keep_copy(path: Path, root: Optional[Path]) -> Path:
 
 
 def stage_received(workspace: Optional[str], relative: str) -> Optional[Path]:
-    """Always confined to the workspace, which tools could have changed since the owner sent the file."""
     if not workspace:
         return None
     try:
